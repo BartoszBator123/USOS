@@ -1,0 +1,6 @@
+{
+  "name": "Planer USOS UW",
+  "description": "Minimalistyczny układacz planu zajęć dla Uniwersytetu Warszawskiego z podziałką co 15 minut i automatycznym doborem bezkolizyjnych wariantów przez USOS API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
