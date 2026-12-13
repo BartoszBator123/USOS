@@ -69,39 +69,52 @@ function buildUrl(base: string, path: string, params: Record<string, string | nu
   return suffix ? `${base}/${path}?${suffix}` : `${base}/${path}`;
 }
 
+let proxyAvailable: boolean | null =
+  typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io')
+    ? false
+    : null;
+
 async function callUsosEndpoint<T>(
   path: string,
   params: Record<string, string | number>,
-  timeoutMs = 5500
+  timeoutMs = 8000
 ): Promise<T> {
-  // 1. Try same-origin backend proxy first (eliminates browser CORS & JSONP script errors)
-  const proxyUrl = buildUrl('/api/usos', path, params);
-  try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-    const res = await fetch(proxyUrl, { signal: controller.signal });
-    window.clearTimeout(timer);
+  // 1. Try same-origin backend proxy when available (e.g. local/Cloud Run Express)
+  if (proxyAvailable !== false) {
+    const proxyUrl = buildUrl('/api/usos', path, params);
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      const res = await fetch(proxyUrl, { signal: controller.signal });
+      window.clearTimeout(timer);
 
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/json')) {
-      return (await res.json()) as T;
-    }
-    if (res.status === 502) {
-      throw new Error('USOS_UNREACHABLE');
-    }
-    if (res.status >= 400 && contentType.includes('application/json')) {
-      throw new UsosHttpError(res.status);
-    }
-  } catch (err) {
-    if (err instanceof UsosHttpError) {
-      throw err;
-    }
-    if (err instanceof Error && err.message === 'USOS_UNREACHABLE') {
-      throw err;
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        proxyAvailable = true;
+        return (await res.json()) as T;
+      }
+      if (res.status === 502) {
+        proxyAvailable = true;
+        throw new Error('USOS_UNREACHABLE');
+      }
+      if (res.status >= 400 && contentType.includes('application/json')) {
+        proxyAvailable = true;
+        throw new UsosHttpError(res.status);
+      }
+      // Static host (e.g. GitHub Pages) returns text/html 404/200 SPA fallback
+      proxyAvailable = false;
+    } catch (err) {
+      if (err instanceof UsosHttpError) {
+        throw err;
+      }
+      if (err instanceof Error && err.message === 'USOS_UNREACHABLE') {
+        throw err;
+      }
+      proxyAvailable = false;
     }
   }
 
-  // 2. Fallback to direct fetch only if /api/usos proxy is absent (e.g. static host)
+  // 2. Direct CORS fetch to UW USOS API (works directly from GitHub Pages)
   let lastError: unknown;
   for (const base of USOS_BASES) {
     const url = buildUrl(base, path, params);
@@ -113,7 +126,8 @@ async function callUsosEndpoint<T>(
       if (res.ok) {
         return (await res.json()) as T;
       }
-      if (res.status === 400 || res.status === 404) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.status >= 400 && contentType.includes('application/json')) {
         throw new UsosHttpError(res.status);
       }
     } catch (err) {
