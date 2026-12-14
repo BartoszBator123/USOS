@@ -1,15 +1,40 @@
 import React, { useMemo, useState } from 'react';
-import { Lock, Unlock, Ban, X, ArrowRightLeft } from 'lucide-react';
-import { CourseData, DayIndex, ScheduledBlock } from '../types/schedule';
-import { DAY_NAMES_PL, DAY_SHORT_PL, formatMinutes } from '../utils/time';
+import { Lock, Unlock, Ban, X, ArrowRightLeft, Navigation } from 'lucide-react';
+import {
+  BlockedTimeSlot,
+  CommuteDurationMap,
+  CommuteEdgeInfo,
+  CourseData,
+  DayIndex,
+  ScheduledBlock,
+  TravelModeOption,
+} from '../types/schedule';
+import {
+  DAY_NAMES_PL,
+  DAY_SHORT_PL,
+  formatFrequencyShortPl,
+  formatMinutes,
+  frequenciesOverlap,
+} from '../utils/time';
+import {
+  estimateHeuristicTravelMinutes,
+  getDepartureBucketMin,
+  makeCommuteKey,
+  normalizeBuildingName,
+} from '../services/googleMapsTravel';
 
 interface TimetableGridProps {
   blocks: ScheduledBlock[];
   courses: Record<string, CourseData>;
   pinnedGroups: Record<string, number>;
   dayStartLimits?: Partial<Record<DayIndex, number>>;
+  blockedTimeSlots?: BlockedTimeSlot[];
+  commuteMap?: CommuteDurationMap;
+  useTravelTimes?: boolean;
+  travelMode?: TravelModeOption;
   onPinGroup: (varKey: string, groupNumber: number | null) => void;
   onExcludeGroup: (varKey: string, groupNumber: number) => void;
+  onInspectCommute?: (edge: CommuteEdgeInfo) => void;
 }
 
 const COURSE_PALETTES = [
@@ -26,29 +51,93 @@ const COURSE_PALETTES = [
   { bg: 'bg-lime-50/90', border: 'border-lime-300', title: 'text-lime-950', meta: 'text-lime-800', hover: 'hover:border-lime-500' },
 ];
 
-// 15 minutes = 17px -> 1 hour = 68px -> 90 min block = 102px (clean readability)
+// 15 minutes = 17px -> 1 hour = 68px -> 90 min block = 102px
 const PX_PER_15_MIN = 17;
 const PX_PER_MIN = PX_PER_15_MIN / 15;
+
+interface PositionedBlock {
+  block: ScheduledBlock;
+  colIndex: number;
+  colCount: number;
+}
+
+function layoutDayBlocks(dayBlocks: ScheduledBlock[]): PositionedBlock[] {
+  const sorted = [...dayBlocks].sort(
+    (a, b) => a.startMin - b.startMin || a.endMin - b.endMin
+  );
+  const clusters: ScheduledBlock[][] = [];
+
+  for (const b of sorted) {
+    let placed = false;
+    for (const cluster of clusters) {
+      const clusterMaxEnd = Math.max(...cluster.map((c) => c.endMin));
+      if (b.startMin < clusterMaxEnd) {
+        cluster.push(b);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      clusters.push([b]);
+    }
+  }
+
+  const out: PositionedBlock[] = [];
+  for (const cluster of clusters) {
+    const laneEnds: number[] = [];
+    const assigned: Array<{ block: ScheduledBlock; lane: number }> = [];
+
+    for (const b of cluster) {
+      let lane = laneEnds.findIndex((end) => end <= b.startMin);
+      if (lane === -1) {
+        lane = laneEnds.length;
+        laneEnds.push(b.endMin);
+      } else {
+        laneEnds[lane] = b.endMin;
+      }
+      assigned.push({ block: b, lane });
+    }
+
+    const totalLanes = Math.max(1, laneEnds.length);
+    for (const item of assigned) {
+      out.push({
+        block: item.block,
+        colIndex: item.lane,
+        colCount: totalLanes,
+      });
+    }
+  }
+
+  return out;
+}
 
 export const TimetableGrid: React.FC<TimetableGridProps> = ({
   blocks,
   courses,
   pinnedGroups,
   dayStartLimits = {},
+  blockedTimeSlots = [],
+  commuteMap = {},
+  useTravelTimes = true,
+  travelMode = 'TRANSIT',
   onPinGroup,
   onExcludeGroup,
+  onInspectCommute,
 }) => {
   const [selectedBlock, setSelectedBlock] = useState<ScheduledBlock | null>(null);
 
-  const hasSaturday = useMemo(() => blocks.some((b) => b.day === 5), [blocks]);
+  const hasSaturday = useMemo(
+    () => blocks.some((b) => b.day === 5) || blockedTimeSlots.some((s) => s.day === 5),
+    [blocks, blockedTimeSlots]
+  );
   const days: DayIndex[] = useMemo(
     () => (hasSaturday ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4]),
     [hasSaturday]
   );
 
   const { gridStartMin, gridEndMin } = useMemo(() => {
-    let minStart = 8 * 60; // 08:00
-    let maxEnd = 20 * 60;  // 20:00
+    let minStart = 8 * 60;
+    let maxEnd = 20 * 60;
     for (const b of blocks) {
       if (b.startMin < minStart) minStart = Math.floor(b.startMin / 60) * 60;
       if (b.endMin > maxEnd) maxEnd = Math.ceil(b.endMin / 60) * 60;
@@ -66,7 +155,52 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
 
   const totalHeightPx = (gridEndMin - gridStartMin) * PX_PER_MIN;
 
-  // Alternative groups for currently inspected block (shown as dashed ghost outlines)
+  // Detect inter-building commutes between consecutive blocks on the same day
+  const commuteTransitions = useMemo(() => {
+    if (!useTravelTimes) return [];
+    const seen = new Set<string>();
+    const list: Array<{ edge: CommuteEdgeInfo; gapMin: number }> = [];
+
+    for (const dayIdx of days) {
+      const dayBlocks = blocks
+        .filter((b) => b.day === dayIdx)
+        .sort((a, b) => a.startMin - b.startMin);
+
+      for (let i = 0; i < dayBlocks.length - 1; i++) {
+        const a = dayBlocks[i];
+        // Find next overlapping-parity block
+        for (let j = i + 1; j < dayBlocks.length; j++) {
+          const b = dayBlocks[j];
+          if (!frequenciesOverlap(a.frequency, b.frequency)) continue;
+          if (b.startMin < a.endMin) continue;
+
+          const b1 = normalizeBuildingName(a.building);
+          const b2 = normalizeBuildingName(b.building);
+          if (b1 && b2 && b1 !== b2) {
+            const key = makeCommuteKey(b1, b2, dayIdx, a.endMin, travelMode);
+            if (!seen.has(key)) {
+              seen.add(key);
+              const edge: CommuteEdgeInfo = commuteMap[key] || {
+                key,
+                fromBuilding: b1,
+                toBuilding: b2,
+                day: dayIdx,
+                departureMin: getDepartureBucketMin(a.endMin),
+                durationMinutes: estimateHeuristicTravelMinutes(b1, b2, travelMode),
+                travelMode,
+                source: 'heuristic',
+              };
+              list.push({ edge, gapMin: b.startMin - a.endMin });
+            }
+          }
+          break; // only immediate consecutive transition
+        }
+      }
+    }
+
+    return list;
+  }, [blocks, days, useTravelTimes, commuteMap, travelMode]);
+
   const alternativeMeetings = useMemo(() => {
     if (!selectedBlock) return [];
     const course = courses[selectedBlock.courseId];
@@ -178,7 +312,6 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
             className="flex-1 grid relative"
             style={{ gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }}
           >
-            {/* Horizontal 15-min gridlines spanning all day columns */}
             <div className="absolute inset-0 pointer-events-none">
               {timeTicks.map((m) => {
                 const top = (m - gridStartMin) * PX_PER_MIN + 8;
@@ -200,7 +333,7 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
             </div>
 
             {days.map((dayIdx) => {
-              const dayBlocks = blocks.filter((b) => b.day === dayIdx);
+              const positioned = layoutDayBlocks(blocks.filter((b) => b.day === dayIdx));
               const dayAlts = alternativeMeetings.filter((a) => a.day === dayIdx);
               const dayLimitMin = dayStartLimits[dayIdx];
               const blockedEndMin =
@@ -209,13 +342,15 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                 blockedEndMin !== null && blockedEndMin > gridStartMin
                   ? (blockedEndMin - gridStartMin) * PX_PER_MIN
                   : 0;
+              const dayBlockedRanges = blockedTimeSlots.filter(
+                (s) => s.day === dayIdx && s.endMin > s.startMin
+              );
 
               return (
                 <div
                   key={dayIdx}
                   className="relative border-r last:border-r-0 border-zinc-200/80"
                 >
-                  {/* Restricted morning hours overlay for this day */}
                   {blockedHeight > 0 && dayLimitMin !== undefined && (
                     <div
                       className="absolute left-0 right-0 z-[5] pointer-events-none bg-zinc-100/80 border-b border-dashed border-zinc-300 px-2 py-1 flex items-end justify-between"
@@ -229,7 +364,25 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                     </div>
                   )}
 
-                  {/* Ghost outlines for alternative groups of selected course */}
+                  {dayBlockedRanges.map((slot) => {
+                    const clampedStart = Math.max(slot.startMin, gridStartMin);
+                    const clampedEnd = Math.min(slot.endMin, gridEndMin);
+                    if (clampedEnd <= clampedStart) return null;
+                    const top = (clampedStart - gridStartMin) * PX_PER_MIN + 8;
+                    const height = Math.max(16, (clampedEnd - clampedStart) * PX_PER_MIN);
+                    return (
+                      <div
+                        key={slot.id}
+                        className="absolute left-0 right-0 z-[5] pointer-events-none bg-zinc-200/55 border-y border-dashed border-zinc-400/80 px-2 py-1 flex items-center justify-between"
+                        style={{ top: `${top}px`, height: `${height}px` }}
+                      >
+                        <span className="font-mono text-[10px] text-zinc-500 tabular-nums truncate">
+                          Wyłączone {formatMinutes(slot.startMin)}–{formatMinutes(slot.endMin)}
+                        </span>
+                      </div>
+                    );
+                  })}
+
                   {dayAlts.map((alt) => {
                     const top = (alt.startMin - gridStartMin) * PX_PER_MIN + 8;
                     const height = Math.max(22, (alt.endMin - alt.startMin) * PX_PER_MIN);
@@ -257,8 +410,7 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                     );
                   })}
 
-                  {/* Scheduled non-overlapping class blocks */}
-                  {dayBlocks.map((block) => {
+                  {positioned.map(({ block, colIndex, colCount }) => {
                     const top = (block.startMin - gridStartMin) * PX_PER_MIN + 8;
                     const height = Math.max(24, (block.endMin - block.startMin) * PX_PER_MIN);
                     const palette = COURSE_PALETTES[block.colorIndex % COURSE_PALETTES.length];
@@ -266,28 +418,38 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                       selectedBlock?.courseId === block.courseId &&
                       selectedBlock?.unitKey === block.unitKey &&
                       selectedBlock?.day === block.day &&
-                      selectedBlock?.startMin === block.startMin;
+                      selectedBlock?.startMin === block.startMin &&
+                      selectedBlock?.frequency === block.frequency;
 
                     const compact = height < 62;
+                    const freqTag = formatFrequencyShortPl(block.frequency);
+                    const widthPct = 100 / colCount;
+                    const leftPct = colIndex * widthPct;
 
                     return (
                       <button
-                        key={`${block.courseId}-${block.unitKey}-${block.day}-${block.startMin}`}
+                        key={`${block.courseId}-${block.unitKey}-${block.day}-${block.startMin}-${block.frequency || 'w'}`}
                         type="button"
                         onClick={() => setSelectedBlock(isSelected ? null : block)}
-                        className={`absolute left-1 right-1 z-10 rounded-md border px-2 py-1.5 text-left transition-all cursor-pointer overflow-hidden flex flex-col justify-between ${
+                        className={`absolute z-10 rounded-md border px-2 py-1.5 text-left transition-all cursor-pointer overflow-hidden flex flex-col justify-between ${
                           palette.bg
                         } ${palette.border} ${palette.hover} ${
                           isSelected ? 'ring-2 ring-blue-600 ring-offset-1 z-30' : ''
                         }`}
-                        style={{ top: `${top}px`, height: `${height - 1}px` }}
+                        style={{
+                          top: `${top}px`,
+                          height: `${height - 1}px`,
+                          left: `calc(${leftPct}% + 4px)`,
+                          width: `calc(${widthPct}% - 8px)`,
+                        }}
                       >
                         <div className="min-w-0">
                           <div className="flex items-center justify-between gap-1">
                             <span
-                              className={`font-mono text-[10px] tabular-nums truncate ${palette.meta}`}
+                              className={`text-[10.5px] font-medium truncate ${palette.meta}`}
                             >
-                              {block.courseId} · gr. {block.groupNumber}
+                              {block.classType} · gr. {block.groupNumber}
+                              {freqTag ? ` · ${freqTag}` : ''}
                             </span>
                             {block.locked && (
                               <Lock className={`w-3 h-3 shrink-0 ${palette.meta}`} aria-label="Przypięta grupa" />
@@ -307,10 +469,11 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                             <span className="font-mono tabular-nums shrink-0">
                               {formatMinutes(block.startMin)}–{formatMinutes(block.endMin)}
                             </span>
-                            <span className="truncate text-right">
-                              {block.classType}
-                              {block.room ? ` · ${block.room}` : ''}
-                            </span>
+                            {(block.room || block.building) && (
+                              <span className="truncate text-right">
+                                {block.room || block.building}
+                              </span>
+                            )}
                           </div>
                         )}
                       </button>
@@ -323,14 +486,70 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
         </div>
       </div>
 
+      {/* Inter-building travel times detected in active timetable */}
+      {commuteTransitions.length > 0 && (
+        <div className="border-t border-zinc-200 bg-zinc-50/70 px-4 py-2.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-600">
+          <span className="font-semibold text-zinc-800 inline-flex items-center gap-1.5 mr-1">
+            <Navigation className="w-3 h-3 text-blue-700" />
+            Przejazdy między budynkami:
+          </span>
+          {commuteTransitions.map(({ edge, gapMin }) => {
+            const isShort = edge.durationMinutes > gapMin;
+            const deficit = edge.durationMinutes - gapMin;
+            return (
+              <button
+                key={edge.key}
+                type="button"
+                onClick={() => onInspectCommute?.(edge)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border transition-colors cursor-pointer ${
+                  isShort
+                    ? 'border-amber-300 bg-amber-50 text-amber-950 hover:border-amber-500'
+                    : 'border-zinc-200 bg-white hover:border-blue-400 hover:text-blue-800'
+                }`}
+              >
+                <span className={`font-mono ${isShort ? 'text-amber-700' : 'text-zinc-500'}`}>
+                  {DAY_SHORT_PL[edge.day]} {formatMinutes(edge.departureMin)}
+                </span>
+                <span className="truncate max-w-[230px]">
+                  {edge.fromBuilding.split(' - ')[0]} → {edge.toBuilding.split(' - ')[0]}
+                </span>
+                <span className={`font-mono font-semibold tabular-nums ${isShort ? 'text-amber-950' : 'text-zinc-900'}`}>
+                  {edge.durationMinutes} min
+                </span>
+                <span className={`font-mono tabular-nums ${isShort ? 'text-amber-800 font-medium' : 'text-zinc-400'}`}>
+                  {isShort ? `(okno ${gapMin} min · brakuje ${deficit} min)` : `(okno ${gapMin} min)`}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Selected block quick inspector bar */}
       {selectedBlock && selectedVarKey && (
         <div className="border-t border-zinc-200 bg-zinc-50 px-4 py-3 flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs text-zinc-500">
-              <span className="font-mono font-medium text-zinc-700">{selectedBlock.courseId}</span>
-              <span aria-hidden="true">·</span>
-              <span>{selectedBlock.classType}</span>
+            <div className="text-sm font-semibold text-zinc-900">
+              {selectedBlock.courseName} — Grupa {selectedBlock.groupNumber}
+              {selectedBlock.equivalentGroupNumbers && selectedBlock.equivalentGroupNumbers.length > 1 && (
+                <span className="font-normal text-xs text-zinc-500 ml-1.5">
+                  (równoważne: gr.{' '}
+                  {selectedBlock.equivalentGroupNumbers
+                    .filter((g) => g !== selectedBlock.groupNumber)
+                    .join(', ')}
+                  )
+                </span>
+              )}
+              {selectedBlock.lecturer ? ` (${selectedBlock.lecturer})` : ''}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 mt-0.5">
+              <span className="font-medium text-zinc-700">{selectedBlock.classType}</span>
+              {formatFrequencyShortPl(selectedBlock.frequency) && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatFrequencyShortPl(selectedBlock.frequency)}</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
                 {DAY_NAMES_PL[selectedBlock.day]} {formatMinutes(selectedBlock.startMin)}–{formatMinutes(selectedBlock.endMin)}
@@ -344,10 +563,8 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                   </span>
                 </>
               )}
-            </div>
-            <div className="text-sm font-semibold text-zinc-900 mt-0.5">
-              {selectedBlock.courseName} — Grupa {selectedBlock.groupNumber}
-              {selectedBlock.lecturer ? ` (${selectedBlock.lecturer})` : ''}
+              <span aria-hidden="true">·</span>
+              <span className="font-mono text-zinc-400">{selectedBlock.courseId}</span>
             </div>
           </div>
 

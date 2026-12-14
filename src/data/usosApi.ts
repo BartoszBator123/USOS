@@ -44,6 +44,13 @@ interface UsosActivityRaw {
   building_name?: LangDict;
   room_number?: string;
   frequency?: string;
+  lecturer_ids?: number[];
+}
+
+interface UsosUserRaw {
+  id: number | string;
+  first_name?: string;
+  last_name?: string;
 }
 
 interface UsosCourseRaw {
@@ -183,7 +190,9 @@ export async function fetchUsosTerms(): Promise<{ terms: UsosTerm[]; live: boole
   }
 }
 
-function parseUsosDateTime(dateTimeStr: string): { day: DayIndex; minutes: number } | null {
+function parseUsosDateTime(
+  dateTimeStr: string
+): { date: string; day: DayIndex; minutes: number } | null {
   // Expected format: "YYYY-MM-DD HH:MM:SS"
   const [datePart, timePart] = dateTimeStr.split(' ');
   if (!datePart || !timePart) return null;
@@ -194,7 +203,16 @@ function parseUsosDateTime(dateTimeStr: string): { day: DayIndex; minutes: numbe
   const day = (jsDay - 1) as DayIndex; // 0=Mon .. 5=Sat
   const [hh, mm] = timePart.split(':').map(Number);
   if (Number.isNaN(hh) || Number.isNaN(mm)) return null;
-  return { day, minutes: hh * 60 + mm };
+  return { date: datePart, day, minutes: hh * 60 + mm };
+}
+
+function getIsoWeekNumber(dateStr: string): number {
+  const date = new Date(`${dateStr}T12:00:00Z`);
+  if (Number.isNaN(date.getTime())) return 0;
+  const dayNum = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  return Math.ceil(((date.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
 }
 
 function inferFacultyFromCode(code: string): string {
@@ -205,13 +223,22 @@ function inferFacultyFromCode(code: string): string {
   return 'Uniwersytet Warszawski';
 }
 
-function normalizeActivitiesToUnits(activities: UsosActivityRaw[]): CourseUnit[] {
+function normalizeActivitiesToUnits(
+  activities: UsosActivityRaw[],
+  lecturerNames: Map<number, string>
+): CourseUnit[] {
   const unitMap = new Map<
     string,
     {
       unitId?: number;
       classType: string;
-      groups: Map<number, TimeMeeting[]>;
+      groups: Map<
+        number,
+        {
+          lecturerIds: Set<number>;
+          meetings: TimeMeeting[];
+        }
+      >;
     }
   >();
 
@@ -234,7 +261,19 @@ function normalizeActivitiesToUnits(activities: UsosActivityRaw[]): CourseUnit[]
     }
     const unitEntry = unitMap.get(unitKey)!;
     if (!unitEntry.groups.has(groupNumber)) {
-      unitEntry.groups.set(groupNumber, []);
+      unitEntry.groups.set(groupNumber, {
+        lecturerIds: new Set<number>(),
+        meetings: [],
+      });
+    }
+
+    const groupEntry = unitEntry.groups.get(groupNumber)!;
+    if (Array.isArray(act.lecturer_ids)) {
+      for (const lid of act.lecturer_ids) {
+        if (typeof lid === 'number' && Number.isFinite(lid)) {
+          groupEntry.lecturerIds.add(lid);
+        }
+      }
     }
 
     const meeting: TimeMeeting = {
@@ -244,17 +283,31 @@ function normalizeActivitiesToUnits(activities: UsosActivityRaw[]): CourseUnit[]
       building: act.building_name?.pl || act.building_name?.en,
       room: act.room_number || undefined,
       frequency: act.frequency || undefined,
+      occurrenceDates: [startParsed.date],
     };
 
-    const existing = unitEntry.groups.get(groupNumber)!;
-    const isDup = existing.some(
+    const existing = groupEntry.meetings;
+    const match = existing.find(
       (m) =>
         m.day === meeting.day &&
         m.startMin === meeting.startMin &&
         m.endMin === meeting.endMin
     );
-    if (!isDup) {
+    if (!match) {
       existing.push(meeting);
+    } else {
+      if (match.occurrenceDates) {
+        if (!match.occurrenceDates.includes(startParsed.date)) {
+          match.occurrenceDates.push(startParsed.date);
+          match.occurrenceDates.sort();
+        }
+      } else {
+        match.occurrenceDates = [startParsed.date];
+      }
+      if (match.frequency && meeting.frequency && match.frequency !== meeting.frequency) {
+        // Appears in both even and odd fortnightly queries -> weekly meeting
+        match.frequency = 'every_week';
+      }
     }
   }
 
@@ -262,10 +315,30 @@ function normalizeActivitiesToUnits(activities: UsosActivityRaw[]): CourseUnit[]
   for (const [unitKey, entry] of unitMap.entries()) {
     const groups: GroupOption[] = Array.from(entry.groups.entries())
       .sort(([a], [b]) => a - b)
-      .map(([groupNumber, meetings]) => ({
-        groupNumber,
-        meetings: meetings.sort((a, b) => a.day - b.day || a.startMin - b.startMin),
-      }));
+      .map(([groupNumber, groupEntry]) => {
+        const resolvedNames = Array.from(groupEntry.lecturerIds)
+          .map((id) => lecturerNames.get(id))
+          .filter((name): name is string => Boolean(name));
+        const lecturer = resolvedNames.length > 0 ? Array.from(new Set(resolvedNames)).join(', ') : undefined;
+
+        for (const m of groupEntry.meetings) {
+          if (m.occurrenceDates && m.occurrenceDates.length >= 2) {
+            const parities = new Set(m.occurrenceDates.map((d) => getIsoWeekNumber(d) % 2));
+            if (parities.size > 1) {
+              m.frequency = 'every_week';
+            } else if (!m.frequency || m.frequency === 'every_second_week') {
+              const onlyParity = Array.from(parities)[0];
+              m.frequency = onlyParity === 0 ? 'even_weeks' : 'odd_weeks';
+            }
+          }
+        }
+
+        return {
+          groupNumber,
+          lecturer,
+          meetings: groupEntry.meetings.sort((a, b) => a.day - b.day || a.startMin - b.startMin),
+        };
+      });
 
     if (groups.length > 0) {
       units.push({
@@ -278,6 +351,46 @@ function normalizeActivitiesToUnits(activities: UsosActivityRaw[]): CourseUnit[]
   }
 
   return units;
+}
+
+async function fetchLecturerNamesMap(lecturerIds: number[]): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  if (lecturerIds.length === 0) return result;
+
+  const uniqueIds = Array.from(new Set(lecturerIds));
+  const chunkSize = 50;
+  const chunks: number[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    chunks.push(uniqueIds.slice(i, i + chunkSize));
+  }
+
+  await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const resp = await callUsosEndpoint<Record<string, UsosUserRaw> | UsosUserRaw[]>(
+          'users/users',
+          {
+            user_ids: chunk.join('|'),
+            fields: 'id|first_name|last_name',
+          },
+          6000
+        );
+        const entries = Array.isArray(resp) ? resp : Object.values(resp || {});
+        for (const u of entries) {
+          if (!u) continue;
+          const uid = Number(u.id);
+          const fullName = [u.first_name, u.last_name].filter(Boolean).join(' ').trim();
+          if (Number.isFinite(uid) && fullName) {
+            result.set(uid, fullName);
+          }
+        }
+      } catch {
+        // Non-fatal: lecturer resolution is optional enrichment
+      }
+    })
+  );
+
+  return result;
 }
 
 export interface UsosSyncResult {
@@ -297,77 +410,65 @@ export async function syncCoursesWithUsos(
   const emptyCourses: string[] = [];
   let anySuccess = false;
 
-  // Compute second week date to capture biweekly activities too
-  const week2Date = new Date(`${weekStartMonday}T12:00:00`);
-  week2Date.setDate(week2Date.getDate() + 7);
-  const week2Monday = week2Date.toISOString().slice(0, 10);
+  // Fetch 4 consecutive weeks to capture biweekly, triweekly, delayed-start, and irregular calendar dates
+  const addDaysIso = (baseIso: string, days: number): string => {
+    const d = new Date(`${baseIso}T12:00:00`);
+    d.setDate(d.getDate() + days);
+    return d.toISOString().slice(0, 10);
+  };
+  const weekMondays = [
+    weekStartMonday,
+    addDaysIso(weekStartMonday, 7),
+    addDaysIso(weekStartMonday, 14),
+    addDaysIso(weekStartMonday, 21),
+  ];
+
+  interface RawFetchedCourse {
+    trimmed: string;
+    courseMeta: UsosCourseRaw;
+    combined: UsosActivityRaw[];
+  }
+  const fetchedList: RawFetchedCourse[] = [];
+  const allLecturerIds: number[] = [];
 
   await Promise.all(
     courseCodes.map(async (code) => {
       const trimmed = code.trim();
       if (!trimmed) return;
       try {
-        const [courseMeta, ttWeek1, ttWeek2] = await Promise.all([
+        const fetchWeek = (start: string) =>
+          callUsosEndpoint<UsosActivityRaw[]>('tt/course_edition', {
+            course_id: trimmed,
+            term_id: termId,
+            start,
+            days: 7,
+            fields:
+              'start_time|end_time|name|classtype_name|group_number|unit_id|building_name|room_number|frequency|lecturer_ids',
+          }).catch((e) => {
+            if (e instanceof UsosHttpError) return [] as UsosActivityRaw[];
+            throw e;
+          });
+
+        const [courseMeta, ...weekArrays] = await Promise.all([
           callUsosEndpoint<UsosCourseRaw>('courses/course', {
             course_id: trimmed,
             fields: 'id|name|profile_url',
           }),
-          callUsosEndpoint<UsosActivityRaw[]>('tt/course_edition', {
-            course_id: trimmed,
-            term_id: termId,
-            start: weekStartMonday,
-            days: 7,
-            fields:
-              'start_time|end_time|name|classtype_name|group_number|unit_id|building_name|room_number|frequency',
-          }).catch((e) => {
-            if (e instanceof UsosHttpError) return [] as UsosActivityRaw[];
-            throw e;
-          }),
-          callUsosEndpoint<UsosActivityRaw[]>('tt/course_edition', {
-            course_id: trimmed,
-            term_id: termId,
-            start: week2Monday,
-            days: 7,
-            fields:
-              'start_time|end_time|name|classtype_name|group_number|unit_id|building_name|room_number|frequency',
-          }).catch((e) => {
-            if (e instanceof UsosHttpError) return [] as UsosActivityRaw[];
-            throw e;
-          }),
+          ...weekMondays.map((wm) => fetchWeek(wm)),
         ]);
 
         anySuccess = true;
-        const combined = [
-          ...(Array.isArray(ttWeek1) ? ttWeek1 : []),
-          ...(Array.isArray(ttWeek2) ? ttWeek2 : []),
-        ];
-        const units = normalizeActivitiesToUnits(combined);
-
-        if (units.length > 0) {
-          liveCoursesCount++;
-          courses[trimmed] = {
-            id: trimmed,
-            name: courseMeta?.name?.pl || courseMeta?.name?.en || trimmed,
-            faculty: inferFacultyFromCode(trimmed),
-            profileUrl:
-              courseMeta?.profile_url ||
-              `https://usosweb.uw.edu.pl/kontroler.php?_action=katalog2/przedmioty/pokazPrzedmiot&prz_kod=${encodeURIComponent(trimmed)}`,
-            source: 'usos_live',
-            units,
-          };
-          return;
+        const combined = weekArrays.flatMap((arr) => (Array.isArray(arr) ? arr : []));
+        for (const act of combined) {
+          if (Array.isArray(act.lecturer_ids)) {
+            for (const lid of act.lecturer_ids) {
+              if (typeof lid === 'number' && Number.isFinite(lid)) {
+                allLecturerIds.push(lid);
+              }
+            }
+          }
         }
-
-        emptyCourses.push(trimmed);
-        courses[trimmed] = {
-          id: trimmed,
-          name: courseMeta?.name?.pl || courseMeta?.name?.en || trimmed,
-          faculty: inferFacultyFromCode(trimmed),
-          profileUrl: courseMeta?.profile_url,
-          source: 'usos_live',
-          units: [],
-          fetchError: `Brak terminów w USOS API dla semestru ${termId} (tydzień od ${weekStartMonday}).`,
-        };
+        fetchedList.push({ trimmed, courseMeta, combined });
       } catch (err) {
         if (err instanceof UsosHttpError) {
           anySuccess = true;
@@ -384,6 +485,37 @@ export async function syncCoursesWithUsos(
       }
     })
   );
+
+  const lecturerNamesMap = await fetchLecturerNamesMap(allLecturerIds);
+
+  for (const { trimmed, courseMeta, combined } of fetchedList) {
+    const units = normalizeActivitiesToUnits(combined, lecturerNamesMap);
+
+    if (units.length > 0) {
+      liveCoursesCount++;
+      courses[trimmed] = {
+        id: trimmed,
+        name: courseMeta?.name?.pl || courseMeta?.name?.en || trimmed,
+        faculty: inferFacultyFromCode(trimmed),
+        profileUrl:
+          courseMeta?.profile_url ||
+          `https://usosweb.uw.edu.pl/kontroler.php?_action=katalog2/przedmioty/pokazPrzedmiot&prz_kod=${encodeURIComponent(trimmed)}`,
+        source: 'usos_live',
+        units,
+      };
+    } else {
+      emptyCourses.push(trimmed);
+      courses[trimmed] = {
+        id: trimmed,
+        name: courseMeta?.name?.pl || courseMeta?.name?.en || trimmed,
+        faculty: inferFacultyFromCode(trimmed),
+        profileUrl: courseMeta?.profile_url,
+        source: 'usos_live',
+        units: [],
+        fetchError: `Brak terminów w USOS API dla semestru ${termId} (tydzień od ${weekStartMonday}).`,
+      };
+    }
+  }
 
   return {
     courses,

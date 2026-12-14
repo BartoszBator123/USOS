@@ -1,15 +1,21 @@
 import React, { useState } from 'react';
-import { ExternalLink, Lock, Unlock, Plus, Trash2, RotateCcw } from 'lucide-react';
+import { ExternalLink, Lock, Unlock, Plus, Trash2, RotateCcw, Star, ThumbsUp, ThumbsDown } from 'lucide-react';
 import { CourseData } from '../types/schedule';
-import { DAY_SHORT_PL, formatMinutes } from '../utils/time';
+import { DAY_SHORT_PL, formatFrequencyShortPl, formatMinutes } from '../utils/time';
 
 interface CoursesPanelProps {
   subjectCodes: string[];
   enabledCodes: Set<string>;
+  priorityCodes: Set<string>;
   courses: Record<string, CourseData>;
   pinnedGroups: Record<string, number>;
   excludedGroups: Record<string, number[]>;
+  preferredLecturers: string[];
+  avoidedLecturers: string[];
   onToggleCourse: (code: string) => void;
+  onTogglePriorityCourse: (code: string) => void;
+  onTogglePreferredLecturer: (name: string) => void;
+  onToggleAvoidedLecturer: (name: string) => void;
   onAddCourseCode: (code: string) => void;
   onRemoveCourseCode: (code: string) => void;
   onResetDefaultCodes: () => void;
@@ -20,16 +26,24 @@ interface CoursesPanelProps {
 export const CoursesPanel: React.FC<CoursesPanelProps> = ({
   subjectCodes,
   enabledCodes,
+  priorityCodes,
   courses,
   pinnedGroups,
   excludedGroups,
+  preferredLecturers,
+  avoidedLecturers,
   onToggleCourse,
+  onTogglePriorityCourse,
+  onTogglePreferredLecturer,
+  onToggleAvoidedLecturer,
   onAddCourseCode,
   onRemoveCourseCode,
   onResetDefaultCodes,
   onPinGroup,
   onToggleExcludeGroup,
 }) => {
+  const prefSet = new Set(preferredLecturers.map((l) => l.trim().toLowerCase()));
+  const avoidSet = new Set(avoidedLecturers.map((l) => l.trim().toLowerCase()));
   const [newCode, setNewCode] = useState('');
 
   const handleAdd = (e: React.FormEvent) => {
@@ -76,6 +90,7 @@ export const CoursesPanel: React.FC<CoursesPanelProps> = ({
         {subjectCodes.map((code) => {
           const course = courses[code];
           const isEnabled = enabledCodes.has(code);
+          const isPriority = priorityCodes.has(code);
 
           return (
             <div
@@ -92,7 +107,7 @@ export const CoursesPanel: React.FC<CoursesPanelProps> = ({
                     <span className="truncate">{course?.faculty || 'Uniwersytet Warszawski'}</span>
                     <span aria-hidden="true">·</span>
                     <span>
-                      {course?.source === 'usos_live' ? 'USOS API UW' : 'Brak danych z USOS'}
+                      {course?.source === 'usos_live' ? 'USOS API UW' : 'Nie pobrano jeszcze z USOS'}
                     </span>
                   </div>
                   <h3 className="text-sm font-semibold text-zinc-900 mt-1">
@@ -101,6 +116,22 @@ export const CoursesPanel: React.FC<CoursesPanelProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onTogglePriorityCourse(code)}
+                    title={
+                      isPriority
+                        ? 'Usuń priorytet przedmiotu w trybie kolizji'
+                        : 'Oznacz jako przedmiot priorytetowy (algorytm nie pominie go przy kolizji)'
+                    }
+                    className={`p-1.5 rounded transition-colors cursor-pointer ${
+                      isPriority
+                        ? 'text-amber-600 bg-amber-50 hover:bg-amber-100'
+                        : 'text-zinc-400 hover:text-amber-600 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <Star className={`w-3.5 h-3.5 ${isPriority ? 'fill-amber-500' : ''}`} />
+                  </button>
                   {course?.profileUrl && (
                     <a
                       href={course.profileUrl}
@@ -136,7 +167,11 @@ export const CoursesPanel: React.FC<CoursesPanelProps> = ({
                 <p className="text-xs text-amber-700 mt-2">{course.fetchError}</p>
               )}
 
-              {!course || course.units.length === 0 ? (
+              {!course ? (
+                <p className="text-xs text-zinc-500 mt-3">
+                  Kliknij „Pobierz z USOS API” lub „Ułóż plan”, aby pobrać terminy tego przedmiotu.
+                </p>
+              ) : course.units.length === 0 ? (
                 <p className="text-xs text-zinc-500 mt-3">
                   Brak grup zajęciowych dla wybranego semestru.
                 </p>
@@ -161,6 +196,11 @@ export const CoursesPanel: React.FC<CoursesPanelProps> = ({
                             const isPinned = pinned === g.groupNumber;
                             const isExcluded = excluded.has(g.groupNumber);
 
+                            const lecturerName = g.lecturer?.trim();
+                            const normLecturer = lecturerName?.toLowerCase() || '';
+                            const isPrefLecturer = Boolean(normLecturer && prefSet.has(normLecturer));
+                            const isAvoidLecturer = Boolean(normLecturer && avoidSet.has(normLecturer));
+
                             return (
                               <div
                                 key={g.groupNumber}
@@ -172,17 +212,64 @@ export const CoursesPanel: React.FC<CoursesPanelProps> = ({
                                   <span className="font-mono font-semibold text-zinc-700 tabular-nums shrink-0">
                                     gr. {g.groupNumber}
                                   </span>
-                                  <div className="flex flex-wrap items-center gap-x-2 text-zinc-600 truncate">
-                                    {g.meetings.map((m, idx) => (
-                                      <span key={idx} className="font-mono tabular-nums">
-                                        {DAY_SHORT_PL[m.day]} {formatMinutes(m.startMin)}–{formatMinutes(m.endMin)}
-                                        {m.room ? ` (${m.room})` : ''}
-                                      </span>
-                                    ))}
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-x-2 text-zinc-600">
+                                      {g.meetings.map((m, idx) => {
+                                        const freq = formatFrequencyShortPl(m.frequency);
+                                        return (
+                                          <span key={idx} className="font-mono tabular-nums">
+                                            {DAY_SHORT_PL[m.day]} {formatMinutes(m.startMin)}–{formatMinutes(m.endMin)}
+                                            {freq ? ` · ${freq}` : ''}
+                                            {m.room ? ` (${m.room})` : ''}
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                    {lecturerName && (
+                                      <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                                        {lecturerName}
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
 
                                 <div className="flex items-center gap-1 shrink-0">
+                                  {lecturerName && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => onTogglePreferredLecturer(lecturerName)}
+                                        title={
+                                          isPrefLecturer
+                                            ? `Usuń preferencję: ${lecturerName}`
+                                            : `Preferuj prowadzącego: ${lecturerName}`
+                                        }
+                                        className={`p-1 rounded transition-colors cursor-pointer ${
+                                          isPrefLecturer
+                                            ? 'text-emerald-700 bg-emerald-50'
+                                            : 'text-zinc-400 hover:text-emerald-700 hover:bg-zinc-100'
+                                        }`}
+                                      >
+                                        <ThumbsUp className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onToggleAvoidedLecturer(lecturerName)}
+                                        title={
+                                          isAvoidLecturer
+                                            ? `Przestań unikać: ${lecturerName}`
+                                            : `Unikaj prowadzącego: ${lecturerName}`
+                                        }
+                                        className={`p-1 rounded transition-colors cursor-pointer ${
+                                          isAvoidLecturer
+                                            ? 'text-rose-700 bg-rose-50'
+                                            : 'text-zinc-400 hover:text-rose-700 hover:bg-zinc-100'
+                                        }`}
+                                      >
+                                        <ThumbsDown className="w-3 h-3" />
+                                      </button>
+                                    </>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() =>

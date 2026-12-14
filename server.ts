@@ -12,6 +12,7 @@ const ALLOWED_USOS_PATHS = new Set([
   'courses/course',
   'courses/course_edition',
   'tt/course_edition',
+  'users/users',
 ]);
 
 const USOS_UPSTREAMS = [

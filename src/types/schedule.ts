@@ -2,10 +2,23 @@ export type DayIndex = 0 | 1 | 2 | 3 | 4 | 5; // 0 = Poniedziałek ... 5 = Sobot
 
 export type OptimizationStrategy =
   | 'balanced'
+  | 'min_collisions'
   | 'min_gaps'
   | 'min_days'
   | 'late_start'
-  | 'early_end';
+  | 'early_end'
+  | 'free_day';
+
+export interface BlockedTimeSlot {
+  id: string;
+  day: DayIndex;
+  startMin: number;
+  endMin: number;
+}
+
+export type TravelModeOption = 'TRANSIT' | 'WALKING' | 'BICYCLING' | 'DRIVING';
+
+export type WeekParity = 'every' | 'even' | 'odd';
 
 export interface TimeMeeting {
   day: DayIndex;
@@ -14,6 +27,7 @@ export interface TimeMeeting {
   room?: string;
   building?: string;
   frequency?: string;
+  occurrenceDates?: string[]; // Concrete YYYY-MM-DD dates from multi-week USOS fetch
 }
 
 export interface GroupOption {
@@ -51,18 +65,77 @@ export interface ScheduledBlock {
   endMin: number;
   room?: string;
   building?: string;
+  frequency?: string;
+  occurrenceDates?: string[];
   colorIndex: number;
   locked?: boolean;
+  equivalentGroupNumbers?: number[];
+}
+
+export interface CommuteEdgeInfo {
+  key: string;
+  fromBuilding: string;
+  toBuilding: string;
+  day: DayIndex;
+  departureMin: number;
+  durationMinutes: number;
+  distanceMeters?: number;
+  localizedDuration?: string;
+  travelMode: TravelModeOption;
+  source: 'google_maps' | 'heuristic';
+}
+
+export type CommuteDurationMap = Record<string, CommuteEdgeInfo>;
+
+export interface LunchBreakConfig {
+  enabled: boolean;
+  minMinutes: number;
+  windowStartMin: number; // e.g. 12:00 = 720
+  windowEndMin: number;   // e.g. 15:00 = 900
+}
+
+export interface CommuteShortfall {
+  day: DayIndex;
+  fromCourseName: string;
+  fromClassType: string;
+  fromBuilding: string;
+  fromEndMin: number;
+  toCourseName: string;
+  toClassType: string;
+  toBuilding: string;
+  toStartMin: number;
+  gapMinutes: number;
+  travelMinutes: number;
+  deficitMinutes: number;
+  edgeKey: string;
+  travelMode: TravelModeOption;
+  source: 'google_maps' | 'heuristic';
 }
 
 export interface ScheduleMetrics {
   totalMinutes: number;
   gapMinutes: number;
+  commuteMinutes: number;
+  commuteShortfallCount: number;
+  commuteShortfallMinutes: number;
   activeDays: number;
+  singleClassDays: number;
   earliestStartMin: number;
   latestEndMin: number;
   dailyLoadStdDev: number;
+  maxConsecutiveMinutes: number;
+  lunchBreakSatisfiedDays: number;
+  lunchBreakCheckedDays: number;
   score: number;
+}
+
+export interface BlockedHourOverride {
+  courseName: string;
+  classType: string;
+  day: DayIndex;
+  startMin: number;
+  endMin: number;
+  reason: string;
 }
 
 export interface ScheduleVariant {
@@ -73,6 +146,14 @@ export interface ScheduleVariant {
   blocks: ScheduledBlock[];
   metrics: ScheduleMetrics;
   omittedUnits: string[]; // Non-empty only if strict zero-conflict solution was impossible for all units
+  commuteShortfalls: CommuteShortfall[];
+  shortfallParentId?: string;
+  shortfallAltId?: string;
+  isTravelAlternative?: boolean;
+  blockedHourOverrides?: BlockedHourOverride[];
+  blockedParentId?: string;
+  blockedAltId?: string;
+  isBlockedHourAlternative?: boolean;
 }
 
 export interface SolverStats {
@@ -84,6 +165,8 @@ export interface SolverStats {
   variantsReturned: number;
   elapsedMs: number;
   isPartialFallback: boolean;
+  searchExhausted: boolean;
+  localSearchImprovements: number;
 }
 
 export interface SolverResult {
@@ -93,10 +176,24 @@ export interface SolverResult {
 
 export interface SolverConstraints {
   strategy: OptimizationStrategy;
+  strategies?: OptimizationStrategy[];
+  strategyWeights?: Partial<Record<OptimizationStrategy, number>>;
+  freeDays?: DayIndex[];
+  blockedTimeSlots?: BlockedTimeSlot[];
   minBreakMinutes: number;
   pinnedGroups: Record<string, number>;      // `${courseId}::${unitKey}` -> groupNumber
   excludedGroups: Record<string, number[]>;  // `${courseId}::${unitKey}` -> groupNumbers[]
   dayStartLimits?: Partial<Record<DayIndex, number>>; // day -> earliest allowed startMin
+  priorityCourses?: string[];
+  preferredLecturers?: string[];
+  avoidedLecturers?: string[];
+  morningThresholdMin?: number; // Default 09:30 (570)
+  eveningThresholdMin?: number; // Default 17:00 (1020)
+  maxConsecutiveMinutes?: number; // 0 = no limit
+  lunchBreak?: LunchBreakConfig;
+  useTravelTimes?: boolean;
+  travelMode?: TravelModeOption;
+  commuteMap?: CommuteDurationMap;
   maxVariants: number;
 }
 
