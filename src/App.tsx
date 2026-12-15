@@ -24,6 +24,7 @@ import { DEFAULT_SUBJECT_CODES } from './data/fallbackCourses';
 import {
   DEFAULT_UW_TERMS,
   fetchUsosTerms,
+  pickNearestTerm,
   pickTeachingWeekMonday,
   syncCoursesWithUsos,
 } from './data/usosApi';
@@ -179,10 +180,12 @@ interface PersistedState {
   maxConsecutiveMinutes?: number;
   lunchBreakMinutes?: number;
   lunchWindowKey?: string;
+  useComfortHours?: boolean;
   morningThresholdMin?: number;
   eveningThresholdMin?: number;
   preferredLecturers?: string[];
   avoidedLecturers?: string[];
+  defaultsVersion?: number;
 }
 
 function loadPersistedState(): PersistedState | null {
@@ -366,11 +369,12 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
   const [priorityCodes, setPriorityCodes] = useState<Set<string>>(
     () => new Set(saved?.priorityCodes || [])
   );
+  const initialDefaultTerm = useMemo(() => pickNearestTerm(DEFAULT_UW_TERMS), []);
   const [courses, setCourses] = useState<Record<string, CourseData>>({});
   const [terms, setTerms] = useState<UsosTerm[]>(DEFAULT_UW_TERMS);
-  const [selectedTermId, setSelectedTermId] = useState<string>(DEFAULT_UW_TERMS[2].id);
+  const [selectedTermId, setSelectedTermId] = useState<string>(initialDefaultTerm.id);
   const [weekMonday, setWeekMonday] = useState<string>(() =>
-    pickTeachingWeekMonday(DEFAULT_UW_TERMS[2])
+    pickTeachingWeekMonday(initialDefaultTerm)
   );
 
   const [strategies, setStrategies] = useState<OptimizationStrategy[]>(() => {
@@ -418,14 +422,24 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
   const [travelMode, setTravelMode] = useState<TravelModeOption>(
     saved?.travelMode || 'TRANSIT'
   );
-  const [maxConsecutiveMinutes, setMaxConsecutiveMinutes] = useState<number>(
-    typeof saved?.maxConsecutiveMinutes === 'number' ? saved.maxConsecutiveMinutes : 270
-  );
+  const [maxConsecutiveMinutes, setMaxConsecutiveMinutes] = useState<number>(() => {
+    if (typeof saved?.maxConsecutiveMinutes === 'number') {
+      // One-time migration from previous auto-saved default (270 -> 0 = Bez limitu)
+      if ((!saved.defaultsVersion || saved.defaultsVersion < 3) && saved.maxConsecutiveMinutes === 270) {
+        return 0;
+      }
+      return saved.maxConsecutiveMinutes;
+    }
+    return 0;
+  });
   const [lunchBreakMinutes, setLunchBreakMinutes] = useState<number>(
     typeof saved?.lunchBreakMinutes === 'number' ? saved.lunchBreakMinutes : 0
   );
   const [lunchWindowKey, setLunchWindowKey] = useState<string>(
     saved?.lunchWindowKey || '12:00-15:00'
+  );
+  const [useComfortHours, setUseComfortHours] = useState<boolean>(
+    typeof saved?.useComfortHours === 'boolean' ? saved.useComfortHours : false
   );
   const [morningThresholdMin, setMorningThresholdMin] = useState<number>(
     typeof saved?.morningThresholdMin === 'number' ? saved.morningThresholdMin : 9 * 60 + 30
@@ -481,10 +495,12 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
         maxConsecutiveMinutes,
         lunchBreakMinutes,
         lunchWindowKey,
+        useComfortHours,
         morningThresholdMin,
         eveningThresholdMin,
         preferredLecturers,
         avoidedLecturers,
+        defaultsVersion: 3,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -507,6 +523,7 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
     maxConsecutiveMinutes,
     lunchBreakMinutes,
     lunchWindowKey,
+    useComfortHours,
     morningThresholdMin,
     eveningThresholdMin,
     preferredLecturers,
@@ -533,11 +550,7 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
       }
 
       const todayIso = new Date().toISOString().slice(0, 10);
-      const currentOrLatest =
-        loadedTerms.find((t) => t.startDate <= todayIso && t.endDate >= todayIso) ||
-        loadedTerms.find((t) => t.id === '2025L') ||
-        loadedTerms.find((t) => t.isActive) ||
-        loadedTerms[0];
+      const currentOrLatest = pickNearestTerm(loadedTerms, todayIso);
 
       if (!currentOrLatest) {
         setIsSyncing(false);
@@ -552,8 +565,18 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
       let result = await syncCoursesWithUsos(subjectCodes, chosenTerm.id, chosenMonday);
 
       if (result.networkReachable && result.liveCoursesCount === 0) {
-        const candidateTerms = loadedTerms
+        const todayMs = new Date(`${todayIso}T12:00:00`).getTime();
+        const candidateTerms = [...loadedTerms]
           .filter((t) => t.id !== currentOrLatest.id)
+          .sort((a, b) => {
+            const dist = (t: UsosTerm) => {
+              const s = new Date(`${t.startDate}T12:00:00`).getTime();
+              const e = new Date(`${t.endDate}T12:00:00`).getTime();
+              if (!Number.isFinite(s) || !Number.isFinite(e)) return Infinity;
+              return todayMs < s ? s - todayMs : todayMs > e ? todayMs - e : 0;
+            };
+            return dist(a) - dist(b);
+          })
           .slice(0, 5);
         for (const altTerm of candidateTerms) {
           const altMonday = pickTeachingWeekMonday(altTerm);
@@ -702,8 +725,9 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
       priorityCourses: priorityCoursesArr,
       preferredLecturers,
       avoidedLecturers,
-      morningThresholdMin,
-      eveningThresholdMin,
+      useComfortHours,
+      morningThresholdMin: useComfortHours ? morningThresholdMin : undefined,
+      eveningThresholdMin: useComfortHours ? eveningThresholdMin : undefined,
       maxConsecutiveMinutes,
       lunchBreak: lunchBreakConfig,
       useTravelTimes,
@@ -723,6 +747,7 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
       priorityCoursesArr,
       preferredLecturers,
       avoidedLecturers,
+      useComfortHours,
       morningThresholdMin,
       eveningThresholdMin,
       maxConsecutiveMinutes,
@@ -1644,46 +1669,67 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="morning-threshold-select" className="text-xs text-zinc-600">
-                    Komfortowy start
+                <div className="pt-1 space-y-2">
+                  <label className="flex items-start gap-2 text-xs text-zinc-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={useComfortHours}
+                      onChange={(e) => {
+                        setUseComfortHours(e.target.checked);
+                        setActiveVariantId('variant-1');
+                      }}
+                      className="mt-0.5 h-3.5 w-3.5 rounded border-zinc-300 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                    />
+                    <span className="leading-snug">
+                      Wybierz komfortowe godziny startu i końca
+                    </span>
                   </label>
-                  <select
-                    id="morning-threshold-select"
-                    value={morningThresholdMin}
-                    onChange={(e) => {
-                      setMorningThresholdMin(Number(e.target.value));
-                      setActiveVariantId('variant-1');
-                    }}
-                    className="px-2 py-1 text-xs font-mono bg-zinc-50 border border-zinc-200 rounded focus:outline-none focus:border-blue-600 cursor-pointer"
-                  >
-                    {MORNING_THRESHOLD_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
 
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="evening-threshold-select" className="text-xs text-zinc-600">
-                    Komfortowy koniec
-                  </label>
-                  <select
-                    id="evening-threshold-select"
-                    value={eveningThresholdMin}
-                    onChange={(e) => {
-                      setEveningThresholdMin(Number(e.target.value));
-                      setActiveVariantId('variant-1');
-                    }}
-                    className="px-2 py-1 text-xs font-mono bg-zinc-50 border border-zinc-200 rounded focus:outline-none focus:border-blue-600 cursor-pointer"
-                  >
-                    {EVENING_THRESHOLD_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  {useComfortHours && (
+                    <div className="space-y-2 pl-5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="morning-threshold-select" className="text-xs text-zinc-600">
+                          Komfortowy start
+                        </label>
+                        <select
+                          id="morning-threshold-select"
+                          value={morningThresholdMin}
+                          onChange={(e) => {
+                            setMorningThresholdMin(Number(e.target.value));
+                            setActiveVariantId('variant-1');
+                          }}
+                          className="px-2 py-1 text-xs font-mono bg-zinc-50 border border-zinc-200 rounded focus:outline-none focus:border-blue-600 cursor-pointer"
+                        >
+                          {MORNING_THRESHOLD_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="evening-threshold-select" className="text-xs text-zinc-600">
+                          Komfortowy koniec
+                        </label>
+                        <select
+                          id="evening-threshold-select"
+                          value={eveningThresholdMin}
+                          onChange={(e) => {
+                            setEveningThresholdMin(Number(e.target.value));
+                            setActiveVariantId('variant-1');
+                          }}
+                          className="px-2 py-1 text-xs font-mono bg-zinc-50 border border-zinc-200 rounded focus:outline-none focus:border-blue-600 cursor-pointer"
+                        >
+                          {EVENING_THRESHOLD_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 

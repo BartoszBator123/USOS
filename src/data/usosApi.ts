@@ -161,6 +161,40 @@ export function pickTeachingWeekMonday(term: UsosTerm): string {
   return start.toISOString().slice(0, 10);
 }
 
+export function pickNearestTerm(termsList: UsosTerm[], referenceIso?: string): UsosTerm {
+  const fallback = termsList[0] || DEFAULT_UW_TERMS[0];
+  if (termsList.length === 0) return fallback;
+
+  const todayIso = referenceIso || new Date().toISOString().slice(0, 10);
+  const ongoing = termsList.find((t) => t.startDate <= todayIso && t.endDate >= todayIso);
+  if (ongoing) return ongoing;
+
+  const todayMs = new Date(`${todayIso}T12:00:00`).getTime();
+  const upcoming = termsList
+    .filter((t) => t.startDate > todayIso)
+    .sort((a, b) => a.startDate.localeCompare(b.startDate));
+  if (upcoming.length > 0) {
+    const nextStartMs = new Date(`${upcoming[0].startDate}T12:00:00`).getTime();
+    if (Number.isFinite(nextStartMs) && nextStartMs - todayMs <= 160 * 86_400_000) {
+      return upcoming[0];
+    }
+  }
+
+  let best = fallback;
+  let bestDist = Infinity;
+  for (const t of termsList) {
+    const startMs = new Date(`${t.startDate}T12:00:00`).getTime();
+    const endMs = new Date(`${t.endDate}T12:00:00`).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    const dist = todayMs < startMs ? startMs - todayMs : todayMs > endMs ? todayMs - endMs : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = t;
+    }
+  }
+  return best;
+}
+
 export async function fetchUsosTerms(): Promise<{ terms: UsosTerm[]; live: boolean }> {
   try {
     const raw = await callUsosEndpoint<UsosTermRaw[]>('terms/terms_index', {

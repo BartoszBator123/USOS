@@ -187,8 +187,9 @@ export interface SolverConstraints {
   priorityCourses?: string[];
   preferredLecturers?: string[];
   avoidedLecturers?: string[];
-  morningThresholdMin?: number; // Default 09:30 (570)
-  eveningThresholdMin?: number; // Default 17:00 (1020)
+  useComfortHours?: boolean;
+  morningThresholdMin?: number; // Active when useComfortHours is true (default 09:30 / 570)
+  eveningThresholdMin?: number; // Active when useComfortHours is true (default 17:00 / 1020)
   maxConsecutiveMinutes?: number; // 0 = no limit
   lunchBreak?: LunchBreakConfig;
   useTravelTimes?: boolean;

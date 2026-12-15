@@ -87,8 +87,8 @@ interface EvalContext {
   freeDays: DayIndex[];
   preferredLecturers: Set<string>;
   avoidedLecturers: Set<string>;
-  morningThresholdMin: number;
-  eveningThresholdMin: number;
+  morningThresholdMin: number | null;
+  eveningThresholdMin: number | null;
   minBreakMinutes: number;
   useTravelTimes: boolean;
   enforceTravelAsHardConstraint: boolean;
@@ -847,13 +847,13 @@ function evaluateParityBlocks(
     const lastEnd = dayBlocks[dayBlocks.length - 1].endMin;
     totalSpanMinutes += Math.max(0, lastEnd - firstStart);
 
-    if (firstStart < morningCut) {
+    if (morningCut !== null && firstStart < morningCut) {
       earlyMorningPenalty += morningCut - firstStart;
     }
     if (firstStart < 12 * 60) {
       lateStartExcess += 12 * 60 - firstStart;
     }
-    if (lastEnd > eveningCut) {
+    if (eveningCut !== null && lastEnd > eveningCut) {
       lateEveningPenalty += lastEnd - eveningCut;
     }
     if (lastEnd > 15 * 60) {
@@ -1075,7 +1075,9 @@ function computeSingleStrategyPenalty(
   stats: ParityEvalStats,
   commuteShortfallCount: number,
   commuteShortfallMinutes: number,
-  freeDaysLen: number
+  freeDaysLen: number,
+  hasMorningThreshold = true,
+  hasEveningThreshold = true
 ): number {
   switch (strategy) {
     case 'min_collisions':
@@ -1101,14 +1103,14 @@ function computeSingleStrategyPenalty(
     case 'late_start':
       return (
         stats.earlyMorningPenalty * 2.8 +
-        stats.lateStartExcess * 0.35 +
+        stats.lateStartExcess * (hasMorningThreshold ? 0.35 : 1.15) +
         stats.gapFatigue * 1.1 +
         stats.activeDays * 45
       );
     case 'early_end':
       return (
         stats.lateEveningPenalty * 2.6 +
-        stats.earlyEndExcess * 0.35 +
+        stats.earlyEndExcess * (hasEveningThreshold ? 0.35 : 1.15) +
         stats.gapFatigue * 1.1 +
         stats.activeDays * 45
       );
@@ -1181,7 +1183,9 @@ function computeMetrics(
         stats,
         commuteShortfallCount,
         commuteShortfallMinutes,
-        ctx.freeDays.length
+        ctx.freeDays.length,
+        ctx.morningThresholdMin !== null,
+        ctx.eveningThresholdMin !== null
       ) *
         ctx.strategyScales[s] *
         ctx.strategyCalibration[s],
@@ -1754,7 +1758,15 @@ function calibrateStrategyScales(
       perStrategySamples
         .get(s)!
         .push(
-          computeSingleStrategyPenalty(s, stats, shortfalls.length, shortMin, ctx.freeDays.length)
+          computeSingleStrategyPenalty(
+            s,
+            stats,
+            shortfalls.length,
+            shortMin,
+            ctx.freeDays.length,
+            ctx.morningThresholdMin !== null,
+            ctx.eveningThresholdMin !== null
+          )
         );
     }
   }
@@ -2065,9 +2077,9 @@ function computeAdmissibleLowerBound(
       if (d < 5) eWeekdays++;
       const fs = state.evenFirstStart[d];
       const le = state.evenLastEnd[d];
-      if (fs < morningCut) eEarly += morningCut - fs;
+      if (morningCut !== null && fs < morningCut) eEarly += morningCut - fs;
       if (fs < 720) eLateStart += 720 - fs;
-      if (le > eveningCut) eLate += le - eveningCut;
+      if (eveningCut !== null && le > eveningCut) eLate += le - eveningCut;
       if (le > 900) eEarlyEnd += le - 900;
       if (le > fs) eSpan += le - fs;
       if (isFree) {
@@ -2082,9 +2094,9 @@ function computeAdmissibleLowerBound(
       if (d < 5) oWeekdays++;
       const fs = state.oddFirstStart[d];
       const le = state.oddLastEnd[d];
-      if (fs < morningCut) oEarly += morningCut - fs;
+      if (morningCut !== null && fs < morningCut) oEarly += morningCut - fs;
       if (fs < 720) oLateStart += 720 - fs;
-      if (le > eveningCut) oLate += le - eveningCut;
+      if (eveningCut !== null && le > eveningCut) oLate += le - eveningCut;
       if (le > 900) oEarlyEnd += le - 900;
       if (le > fs) oSpan += le - fs;
       if (isFree) {
@@ -2147,14 +2159,14 @@ function computeAdmissibleLowerBound(
       case 'late_start':
         return (
           earlyMorning * 2.8 +
-          lateStartExcess * 0.35 +
+          lateStartExcess * (ctx.morningThresholdMin !== null ? 0.35 : 1.15) +
           closed.gapFatigue * 1.1 +
           activeDays * 45
         );
       case 'early_end':
         return (
           lateEvening * 2.6 +
-          earlyEndExcess * 0.35 +
+          earlyEndExcess * (ctx.eveningThresholdMin !== null ? 0.35 : 1.15) +
           closed.gapFatigue * 1.1 +
           activeDays * 45
         );
@@ -2234,8 +2246,12 @@ function computeVariableContributionScore(
 
   for (const m of opt.meetings) {
     if (freeSet.has(m.day)) score += 1000;
-    if (m.startMin < ctx.morningThresholdMin) score += (ctx.morningThresholdMin - m.startMin) * 2;
-    if (m.endMin > ctx.eveningThresholdMin) score += (m.endMin - ctx.eveningThresholdMin) * 2;
+    if (ctx.morningThresholdMin !== null && m.startMin < ctx.morningThresholdMin) {
+      score += (ctx.morningThresholdMin - m.startMin) * 2;
+    }
+    if (ctx.eveningThresholdMin !== null && m.endMin > ctx.eveningThresholdMin) {
+      score += (m.endMin - ctx.eveningThresholdMin) * 2;
+    }
     const bNorm = normalizeBuildingName(m.building);
 
     // Check gaps/commutes caused against neighboring blocks on the same day
@@ -2884,7 +2900,9 @@ function runBranchAndBoundPass(
         stats,
         cand.commuteShortfalls.length,
         shortMin,
-        ctx.freeDays.length
+        ctx.freeDays.length,
+        ctx.morningThresholdMin !== null,
+        ctx.eveningThresholdMin !== null
       ) +
       cand.blockedPenalty +
       cand.lecturerPenalty
@@ -2901,11 +2919,13 @@ function runBranchAndBoundPass(
       bestActiveDaysSeen = cand.metrics.activeDays;
     }
     if (ctx.strategies.includes('late_start')) {
-      const em = Math.max(0, ctx.morningThresholdMin - cand.metrics.earliestStartMin);
+      const refStart = ctx.morningThresholdMin ?? 12 * 60;
+      const em = Math.max(0, refStart - cand.metrics.earliestStartMin);
       if (em < bestEarlyMorningSeen) bestEarlyMorningSeen = em;
     }
     if (ctx.strategies.includes('early_end')) {
-      const le = Math.max(0, cand.metrics.latestEndMin - ctx.eveningThresholdMin);
+      const refEnd = ctx.eveningThresholdMin ?? 15 * 60;
+      const le = Math.max(0, cand.metrics.latestEndMin - refEnd);
       if (le < bestLateEveningSeen) bestLateEveningSeen = le;
     }
     if (ctx.strategies.includes('free_day') && freeDayMask !== 0) {
@@ -3167,10 +3187,10 @@ function runBranchAndBoundPass(
         if (!alreadyOnDay) {
           fitCost += ctx.strategies.includes('min_days') ? 160 : 40;
         }
-        if (m.startMin < ctx.morningThresholdMin) {
+        if (ctx.morningThresholdMin !== null && m.startMin < ctx.morningThresholdMin) {
           fitCost += (ctx.morningThresholdMin - m.startMin) * 1.5;
         }
-        if (m.endMin > ctx.eveningThresholdMin) {
+        if (ctx.eveningThresholdMin !== null && m.endMin > ctx.eveningThresholdMin) {
           fitCost += (m.endMin - ctx.eveningThresholdMin) * 1.5;
         }
       }
@@ -3223,8 +3243,12 @@ function runBranchAndBoundPass(
     } else if (eliteMap.size >= eliteCap) {
       const couldImproveExtreme =
         lb.activeDays < bestActiveDaysSeen ||
-        (ctx.strategies.includes('late_start') && lb.earlyMorning < bestEarlyMorningSeen) ||
-        (ctx.strategies.includes('early_end') && lb.lateEvening < bestLateEveningSeen) ||
+        (ctx.strategies.includes('late_start') &&
+          (ctx.morningThresholdMin !== null ? lb.earlyMorning : lb.lateStartExcess) <
+            bestEarlyMorningSeen) ||
+        (ctx.strategies.includes('early_end') &&
+          (ctx.eveningThresholdMin !== null ? lb.lateEvening : lb.earlyEndExcess) <
+            bestLateEveningSeen) ||
         (ctx.strategies.includes('free_day') &&
           freeDayMask !== 0 &&
           lb.freeDayViolations < bestFreeDayViolSeen);
@@ -3546,8 +3570,9 @@ export function solveSchedule(
     priorityCourses = [],
     preferredLecturers = [],
     avoidedLecturers = [],
-    morningThresholdMin = 9 * 60 + 30,
-    eveningThresholdMin = 17 * 60,
+    useComfortHours,
+    morningThresholdMin,
+    eveningThresholdMin,
     maxConsecutiveMinutes = 0,
     lunchBreak,
     useTravelTimes = true,
@@ -3555,6 +3580,16 @@ export function solveSchedule(
     commuteMap = {},
     maxVariants,
   } = constraints;
+
+  const comfortActive =
+    useComfortHours ??
+    (morningThresholdMin !== undefined || eveningThresholdMin !== undefined);
+  const resolvedMorningThresholdMin = comfortActive
+    ? (morningThresholdMin ?? 9 * 60 + 30)
+    : null;
+  const resolvedEveningThresholdMin = comfortActive
+    ? (eveningThresholdMin ?? 17 * 60)
+    : null;
 
   const activeStrategies = normalizeActiveStrategies(strategy, rawStrategies);
   const { strategyWeights, strategyScales } = buildStrategyWeightsAndScales(
@@ -3579,8 +3614,8 @@ export function solveSchedule(
     freeDays: activeFreeDays,
     preferredLecturers: new Set(preferredLecturers.map(normalizeLecturerName).filter(Boolean)),
     avoidedLecturers: new Set(avoidedLecturers.map(normalizeLecturerName).filter(Boolean)),
-    morningThresholdMin,
-    eveningThresholdMin,
+    morningThresholdMin: resolvedMorningThresholdMin,
+    eveningThresholdMin: resolvedEveningThresholdMin,
     minBreakMinutes,
     useTravelTimes,
     enforceTravelAsHardConstraint: false,
