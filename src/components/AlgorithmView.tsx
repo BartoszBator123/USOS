@@ -181,6 +181,11 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
                   >
                     <td className="py-3 px-4 font-semibold text-zinc-900 whitespace-nowrap">
                       <span>{v.label}</span>
+                      {(v.timeOverlaps?.length ?? 0) > 0 && (
+                        <span className="ml-2 text-[10.5px] font-medium text-rose-700">
+                          (kolizja {v.timeOverlaps!.reduce((acc, o) => acc + o.overlapMinutes, 0)} min)
+                        </span>
+                      )}
                       {hasShortfall && (
                         <span className="ml-2 text-[10.5px] font-medium text-amber-700">
                           (zgrzyt dojazdu -{v.metrics.commuteShortfallMinutes} min)
@@ -191,11 +196,14 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
                           (narusza wyłączone godziny)
                         </span>
                       )}
-                      {!hasShortfall && !v.isBlockedHourAlternative && v.isTravelAlternative && (
-                        <span className="ml-2 text-[10.5px] font-medium text-emerald-700">
-                          (bezpieczny dojazd)
-                        </span>
-                      )}
+                      {!hasShortfall &&
+                        !v.isBlockedHourAlternative &&
+                        !v.isOverlapAlternative &&
+                        v.isTravelAlternative && (
+                          <span className="ml-2 text-[10.5px] font-medium text-emerald-700">
+                            (bezpieczny dojazd)
+                          </span>
+                        )}
                     </td>
                     <td className="py-3 px-4 text-zinc-600 whitespace-nowrap">{v.tag}</td>
                     <td className="py-3 px-4 font-mono tabular-nums text-right text-zinc-800">

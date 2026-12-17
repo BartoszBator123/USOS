@@ -138,6 +138,28 @@ export interface BlockedHourOverride {
   reason: string;
 }
 
+export interface TimeOverlapCollision {
+  day: DayIndex;
+  overlapMinutes: number;
+  firstCourseName: string;
+  firstClassType: string;
+  firstGroupNumber: number;
+  firstStartMin: number;
+  firstEndMin: number;
+  secondCourseName: string;
+  secondClassType: string;
+  secondGroupNumber: number;
+  secondStartMin: number;
+  secondEndMin: number;
+  isLectureInvolved: boolean;
+  overlappingDatesCount?: number;
+  totalDatesCount?: number;
+  overlapDates?: string[];
+  dateRatio?: number;
+  commuteExtraMinutes?: number;
+  isEdgeOverlap?: boolean;
+}
+
 export interface ScheduleVariant {
   id: string;
   label: string;
@@ -154,6 +176,12 @@ export interface ScheduleVariant {
   blockedParentId?: string;
   blockedAltId?: string;
   isBlockedHourAlternative?: boolean;
+  timeOverlaps?: TimeOverlapCollision[];
+  overlapParentId?: string;
+  overlapAltId?: string;
+  isOverlapAlternative?: boolean;
+  relaxedMinBreakUsed?: boolean;
+  requestedMinBreakMinutes?: number;
 }
 
 export interface SolverStats {

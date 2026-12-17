@@ -2126,14 +2126,19 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
                         const isActive = activeVariant?.id === variant.id;
                         const hasShortfall = variant.commuteShortfalls.length > 0;
                         const isBlockedAlt = Boolean(variant.isBlockedHourAlternative);
-                        const isTravelAlt = Boolean(variant.isTravelAlternative && !hasShortfall && !isBlockedAlt);
+                        const isOverlapAlt = Boolean(variant.isOverlapAlternative && (variant.timeOverlaps?.length ?? 0) > 0);
+                        const isTravelAlt = Boolean(
+                          variant.isTravelAlternative && !hasShortfall && !isBlockedAlt && !isOverlapAlt
+                        );
                         return (
                           <button
                             key={variant.id}
                             type="button"
                             onClick={() => setActiveVariantId(variant.id)}
                             title={
-                              hasShortfall
+                              isOverlapAlt
+                                ? `${variant.label}: zawiera wszystkie przedmioty z minimalnym nakładaniem godzin`
+                                : hasShortfall
                                 ? `${variant.label}: czas przejścia/przejazdu może być niewystarczający`
                                 : isBlockedAlt
                                 ? `${variant.label}: wariant alternatywny z naruszeniem wyłączonych godzin`
@@ -2144,6 +2149,8 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
                             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                               isActive
                                 ? 'bg-blue-700 text-white font-semibold'
+                                : isOverlapAlt
+                                ? 'bg-rose-50 text-rose-950 border border-rose-200 hover:bg-rose-100/80 font-medium'
                                 : hasShortfall
                                 ? 'bg-amber-50 text-amber-950 border border-amber-200 hover:bg-amber-100/80 font-medium'
                                 : isBlockedAlt
@@ -2153,14 +2160,21 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
                                 : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200/80 font-medium'
                             }`}
                           >
-                            {hasShortfall && (
+                            {isOverlapAlt && (
+                              <AlertTriangle
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  isActive ? 'text-rose-200' : 'text-rose-600'
+                                }`}
+                              />
+                            )}
+                            {!isOverlapAlt && hasShortfall && (
                               <AlertTriangle
                                 className={`w-3.5 h-3.5 shrink-0 ${
                                   isActive ? 'text-amber-200' : 'text-amber-600'
                                 }`}
                               />
                             )}
-                            {!hasShortfall && isBlockedAlt && (
+                            {!isOverlapAlt && !hasShortfall && isBlockedAlt && (
                               <Clock
                                 className={`w-3.5 h-3.5 shrink-0 ${
                                   isActive ? 'text-indigo-200' : 'text-indigo-600'
@@ -2189,6 +2203,8 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
                         <span>
                           {activeVariant.omittedUnits.length > 0
                             ? `Pominięto ${activeVariant.omittedUnits.length}`
+                            : (activeVariant.timeOverlaps?.length ?? 0) > 0
+                            ? `Kolizja ${activeVariant.timeOverlaps!.reduce((acc, o) => acc + o.overlapMinutes, 0)} min`
                             : '0 kolizji'}
                         </span>
                         <span aria-hidden="true">·</span>
@@ -2360,11 +2376,88 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
                     );
                   })()}
 
+                  {/* Minimal-overlap collision alternative banner */}
+                  {activeVariant?.isOverlapAlternative && (activeVariant.timeOverlaps?.length ?? 0) > 0 && (() => {
+                    const parentVariant = activeVariant.overlapParentId
+                      ? solverResult.variants.find((v) => v.id === activeVariant.overlapParentId)
+                      : undefined;
+                    const totalMin = activeVariant.timeOverlaps!.reduce((acc, o) => acc + o.overlapMinutes, 0);
+                    return (
+                      <div className="bg-rose-50 border border-rose-200 rounded-lg px-4 py-3 space-y-2 text-xs text-rose-950">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                            <div>
+                              <span className="font-semibold">
+                                {activeVariant.label} mieści wszystkie przedmioty z minimalną kolizją czasową ({totalMin} min).
+                              </span>{' '}
+                              Algorytm przestawił pozostałe grupy tak, aby ograniczyć nakładanie się zajęć do minimum (preferując kolizje z udziałem wykładu).
+                            </div>
+                          </div>
+                          {parentVariant && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveVariantId(parentVariant.id)}
+                              className="px-2.5 py-1 bg-white border border-rose-300 rounded text-rose-950 font-medium hover:bg-rose-100 transition-colors cursor-pointer shrink-0"
+                            >
+                              Porównaj z {parentVariant.label} (0 nakładek)
+                            </button>
+                          )}
+                        </div>
+                        <ul className="space-y-1 pl-6 text-[11.5px] text-rose-900">
+                          {activeVariant.timeOverlaps!.map((ov, ovIdx) => (
+                            <li key={`${ov.day}-${ov.firstStartMin}-${ov.secondStartMin}-${ovIdx}`}>
+                              <span className="font-semibold">{DAY_NAMES_PL[ov.day]}:</span>{' '}
+                              {ov.firstCourseName} ({ov.firstClassType} gr. {ov.firstGroupNumber},{' '}
+                              <span className="font-mono">{formatMinutes(ov.firstStartMin)}–{formatMinutes(ov.firstEndMin)}</span>)
+                              {' × '}
+                              {ov.secondCourseName} ({ov.secondClassType} gr. {ov.secondGroupNumber},{' '}
+                              <span className="font-mono">{formatMinutes(ov.secondStartMin)}–{formatMinutes(ov.secondEndMin)}</span>)
+                              {' — '}
+                              <span className="font-mono font-semibold">nakładka {ov.overlapMinutes} min</span>
+                              {ov.isEdgeOverlap && (
+                                <span className="text-rose-700"> (na brzegu zajęć)</span>
+                              )}
+                              {ov.overlappingDatesCount !== undefined && ov.totalDatesCount !== undefined && (
+                                <span className="text-rose-800 font-medium">
+                                  {' · '}tylko {ov.overlappingDatesCount} z {ov.totalDatesCount} terminów
+                                  {ov.overlapDates && ov.overlapDates.length <= 3
+                                    ? ` (${ov.overlapDates.join(', ')})`
+                                    : ''}
+                                </span>
+                              )}
+                              {ov.commuteExtraMinutes && ov.commuteExtraMinutes > 0 && (
+                                <span className="text-rose-700">
+                                  {' · '}+{ov.commuteExtraMinutes} min dojazdu między budynkami
+                                </span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })()}
+
+                  {activeVariant?.relaxedMinBreakUsed && activeVariant.requestedMinBreakMinutes && (
+                    <div className="bg-sky-50 border border-sky-200 rounded-lg px-4 py-2.5 flex items-center gap-2 text-xs text-sky-900">
+                      <Clock className="w-4 h-4 text-sky-700 shrink-0" />
+                      <span>
+                        Aby zmieścić więcej przedmiotów bez nakładek, algorytm złagodził minimalną przerwę ({activeVariant.requestedMinBreakMinutes} min) w wybranych przejściach.
+                      </span>
+                    </div>
+                  )}
+
                   {/* Partial conflict fallback notice if hard constraint couldn't fit 100% */}
                   {activeVariant && activeVariant.omittedUnits.length > 0 && (() => {
                     const blockedAltVariant = activeVariant.blockedAltId
                       ? solverResult.variants.find((v) => v.id === activeVariant.blockedAltId)
                       : undefined;
+                    const overlapAltVariant = activeVariant.overlapAltId
+                      ? solverResult.variants.find((v) => v.id === activeVariant.overlapAltId)
+                      : undefined;
+                    const overlapTotalMin = overlapAltVariant?.timeOverlaps
+                      ? overlapAltVariant.timeOverlaps.reduce((acc, o) => acc + o.overlapMinutes, 0)
+                      : 0;
                     return (
                       <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900">
                         <div>
@@ -2378,6 +2471,16 @@ const PlannerShell: React.FC<PlannerShellProps> = ({ hasMapsKey, quotaExceeded }
                           .
                         </div>
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {overlapAltVariant && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveVariantId(overlapAltVariant.id)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-rose-300 rounded text-rose-950 font-semibold hover:bg-rose-50 cursor-pointer"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+                              Pokaż {overlapAltVariant.label} (wszystkie przedmioty, kolizja {overlapTotalMin} min)
+                            </button>
+                          )}
                           {blockedAltVariant && (
                             <button
                               type="button"

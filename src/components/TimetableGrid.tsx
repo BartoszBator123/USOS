@@ -15,6 +15,7 @@ import {
   formatFrequencyShortPl,
   formatMinutes,
   frequenciesOverlap,
+  meetingsTemporalOverlap,
 } from '../utils/time';
 import {
   estimateHeuristicTravelMinutes,
@@ -333,7 +334,28 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
             </div>
 
             {days.map((dayIdx) => {
-              const positioned = layoutDayBlocks(blocks.filter((b) => b.day === dayIdx));
+              const dayBlocksList = blocks.filter((b) => b.day === dayIdx);
+              const positioned = layoutDayBlocks(dayBlocksList);
+              const collidingKeys = new Set<string>();
+              for (let aIdx = 0; aIdx < dayBlocksList.length; aIdx++) {
+                const a = dayBlocksList[aIdx];
+                for (let bIdx = aIdx + 1; bIdx < dayBlocksList.length; bIdx++) {
+                  const b = dayBlocksList[bIdx];
+                  if (a.courseId === b.courseId && a.unitKey === b.unitKey) continue;
+                  if (
+                    meetingsTemporalOverlap(a, b) &&
+                    a.startMin < b.endMin &&
+                    b.startMin < a.endMin
+                  ) {
+                    collidingKeys.add(
+                      `${a.courseId}-${a.unitKey}-${a.day}-${a.startMin}-${a.frequency || 'w'}`
+                    );
+                    collidingKeys.add(
+                      `${b.courseId}-${b.unitKey}-${b.day}-${b.startMin}-${b.frequency || 'w'}`
+                    );
+                  }
+                }
+              }
               const dayAlts = alternativeMeetings.filter((a) => a.day === dayIdx);
               const dayLimitMin = dayStartLimits[dayIdx];
               const blockedEndMin =
@@ -425,15 +447,21 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                     const freqTag = formatFrequencyShortPl(block.frequency);
                     const widthPct = 100 / colCount;
                     const leftPct = colIndex * widthPct;
+                    const blockKey = `${block.courseId}-${block.unitKey}-${block.day}-${block.startMin}-${block.frequency || 'w'}`;
+                    const hasTimeClash = collidingKeys.has(blockKey);
 
                     return (
                       <button
-                        key={`${block.courseId}-${block.unitKey}-${block.day}-${block.startMin}-${block.frequency || 'w'}`}
+                        key={blockKey}
                         type="button"
                         onClick={() => setSelectedBlock(isSelected ? null : block)}
                         className={`absolute z-10 rounded-md border px-2 py-1.5 text-left transition-all cursor-pointer overflow-hidden flex flex-col justify-between ${
                           palette.bg
-                        } ${palette.border} ${palette.hover} ${
+                        } ${
+                          hasTimeClash
+                            ? 'border-rose-500 ring-1 ring-rose-400/80'
+                            : `${palette.border} ${palette.hover}`
+                        } ${
                           isSelected ? 'ring-2 ring-blue-600 ring-offset-1 z-30' : ''
                         }`}
                         style={{
@@ -451,9 +479,16 @@ export const TimetableGrid: React.FC<TimetableGridProps> = ({
                               {block.classType} · gr. {block.groupNumber}
                               {freqTag ? ` · ${freqTag}` : ''}
                             </span>
-                            {block.locked && (
-                              <Lock className={`w-3 h-3 shrink-0 ${palette.meta}`} aria-label="Przypięta grupa" />
-                            )}
+                            <div className="flex items-center gap-1 shrink-0">
+                              {hasTimeClash && (
+                                <span className="text-[9px] font-semibold uppercase tracking-wide text-rose-700 bg-rose-100 px-1 rounded">
+                                  Kolizja
+                                </span>
+                              )}
+                              {block.locked && (
+                                <Lock className={`w-3 h-3 shrink-0 ${palette.meta}`} aria-label="Przypięta grupa" />
+                              )}
+                            </div>
                           </div>
                           <div
                             className={`text-xs font-semibold leading-tight mt-0.5 ${palette.title} ${
